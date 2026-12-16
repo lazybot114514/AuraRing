@@ -139,6 +139,9 @@ namespace AuraRing
         public static extern IntPtr GetModuleHandle(string lpModuleName);
 
         [DllImport("user32.dll")]
+        public static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
         public static extern short GetAsyncKeyState(int vKey);
 
         [DllImport("user32.dll")]
@@ -584,6 +587,12 @@ namespace AuraRing
         private volatile bool _isDragging = false;
         private long _dragStartedTicks = 0;
 
+        // Hook heartbeat & self-healing state (detects Windows silent WH_MOUSE_LL eviction)
+        private long _lastHookTicks = 0;
+        private Native.POINT _lastPolledCursor;
+        private long _cursorMovedWithoutHookSince = 0;
+        private System.Windows.Forms.Timer _hookHealthTimer;
+
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
 
         private class MessageListenerWindow : NativeWindow
@@ -627,6 +636,7 @@ namespace AuraRing
             // 2. Setup System Tray (click or double-click opens Settings; right-click for menu)
             var menu = new ContextMenuStrip();
             menu.Items.Add("打开设置工作台", null, (s, e) => OpenStudio());
+            menu.Items.Add("重新挂接热键", null, (s, e) => ReinstallGlobalHook("manual"));
             var autoStartItem = new ToolStripMenuItem("开机自动启动", null, (s, e) => ToggleAutoStart((ToolStripMenuItem)s));
             autoStartItem.Checked = IsAutoStartEnabled();
             menu.Items.Add(autoStartItem);
@@ -650,13 +660,82 @@ namespace AuraRing
             _watchdogTimer.Tick += WatchdogTick;
             _watchdogTimer.Start();
 
-            // 4. Install low-level global mouse hook
+            // 4. Install low-level global mouse hook + auto self-healing monitors
             InstallGlobalHook();
+            SetupHookSelfHealing();
 
             if (openSettingsOnStart)
             {
                 OpenStudio();
             }
+        }
+
+        private void SetupHookSelfHealing()
+        {
+            Native.GetCursorPos(out _lastPolledCursor);
+            _lastHookTicks = Stopwatch.GetTimestamp();
+
+            SystemEvents.SessionSwitch += OnSessionSwitch;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
+            // Every 2s: if physical cursor moved on screen while our WH_MOUSE_LL hook received
+            // zero callbacks for > 2.5s, Windows silently evicted the hook -> auto re-hook immediately!
+            _hookHealthTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+            _hookHealthTimer.Tick += (s, e) =>
+            {
+                Native.POINT pt;
+                if (!Native.GetCursorPos(out pt)) return;
+                bool cursorMoved = (pt.x != _lastPolledCursor.x || pt.y != _lastPolledCursor.y);
+                _lastPolledCursor = pt;
+
+                long now = Stopwatch.GetTimestamp();
+                double sinceLastHookSec = (now - Interlocked.Read(ref _lastHookTicks)) / (double)Stopwatch.Frequency;
+
+                if (cursorMoved)
+                {
+                    if (sinceLastHookSec > 2.5)
+                    {
+                        if (_cursorMovedWithoutHookSince == 0)
+                        {
+                            _cursorMovedWithoutHookSince = now;
+                        }
+                        else if ((now - _cursorMovedWithoutHookSince) / (double)Stopwatch.Frequency >= 1.5)
+                        {
+                            _cursorMovedWithoutHookSince = 0;
+                            ReinstallGlobalHook("silent_eviction_detected");
+                        }
+                    }
+                    else
+                    {
+                        _cursorMovedWithoutHookSince = 0;
+                    }
+                }
+            };
+            _hookHealthTimer.Start();
+        }
+
+        private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            if (e.Reason == SessionSwitchReason.SessionUnlock || e.Reason == SessionSwitchReason.ConsoleConnect)
+            {
+                _overlay.BeginInvoke((Action)(() => ReinstallGlobalHook("session_unlock")));
+            }
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume)
+            {
+                _overlay.BeginInvoke((Action)(() => ReinstallGlobalHook("power_resume")));
+            }
+        }
+
+        private void ReinstallGlobalHook(string reason)
+        {
+            UninstallGlobalHook();
+            InstallGlobalHook();
+            Interlocked.Exchange(ref _lastHookTicks, Stopwatch.GetTimestamp());
+            LogHostAsync("HOOK_REINSTALLED reason=" + reason + " id=" + _mouseHookId.ToInt64());
         }
 
         private void OnOverlayReady()
@@ -693,6 +772,9 @@ namespace AuraRing
         private void ExitCleanly()
         {
             _watchdogTimer.Stop();
+            if (_hookHealthTimer != null) _hookHealthTimer.Stop();
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             UninstallGlobalHook();
             _tray.Visible = false;
             _tray.Dispose();
@@ -790,13 +872,8 @@ namespace AuraRing
             _hookDelegate = MouseHookCallback;
             _mouseHookId = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _hookDelegate,
                 Native.GetModuleHandle(null), 0);
-            try
-            {
-                File.AppendAllText(Path.Combine(_appDataDir, "auraring.log"),
-                    DateTime.Now.ToString("HH:mm:ss.fff") + " HOOK_INSTALLED id=" + _mouseHookId.ToInt64() + " err=" + Marshal.GetLastWin32Error() + Environment.NewLine,
-                    Encoding.UTF8);
-            }
-            catch { }
+            Interlocked.Exchange(ref _lastHookTicks, Stopwatch.GetTimestamp());
+            LogHostAsync("HOOK_INSTALLED id=" + _mouseHookId.ToInt64() + " err=" + Marshal.GetLastWin32Error());
         }
 
         private void UninstallGlobalHook()
@@ -826,16 +903,23 @@ namespace AuraRing
         }
 
         /// <summary>
-        /// Zero-stutter, zero-lockup global mouse hook:
-        /// - Does NOT forward WM_MOUSEMOVE over IPC (WebView2 handles native 120Hz pointermove!)
-        /// - NEVER swallows WM_LBUTTONUP / WM_RBUTTONUP / WM_MBUTTONUP
-        /// - Right-click or outside-click ALWAYS dismisses overlay directly in C#
+        /// Ultra-fast, ZERO-blocking low-level mouse hook (< 0.01ms per event):
+        /// - NEVER does disk I/O or Process.GetProcessById inside the hook callback (prevents Windows LowLevelHooksTimeout eviction!)
+        /// - Stamps _lastHookTicks heartbeat on every event for automatic self-healing
         /// </summary>
         private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode >= 0)
             {
+                Interlocked.Exchange(ref _lastHookTicks, Stopwatch.GetTimestamp());
                 int msg = wParam.ToInt32();
+
+                // Fast-path exit for normal WM_MOUSEMOVE (99% of events) -> zero struct marshal overhead!
+                if (msg == Native.WM_MOUSEMOVE)
+                {
+                    return Native.CallNextHookEx(_mouseHookId, nCode, wParam, lParam);
+                }
+
                 var info = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
 
                 bool isTriggerDown =
@@ -855,13 +939,16 @@ namespace AuraRing
                     if (!isStudioFg && fg != _overlay.Handle)
                     {
                         _lastForegroundHwnd = fg;
-                        string profId = DetectForegroundProfileId(fg);
                         int x = info.pt.x;
                         int y = info.pt.y;
                         _isDragging = true;
                         _dragStartedTicks = Stopwatch.GetTimestamp();
-                        LogHost("HOOK_TRIGGER_DOWN x=" + x + " y=" + y + " prof=" + profId);
-                        _overlay.BeginInvoke((Action)(() => _overlay.ShowAtCursor(x, y, profId)));
+                        _overlay.BeginInvoke((Action)(() =>
+                        {
+                            string profId = DetectForegroundProfileId(fg);
+                            LogHostAsync("HOOK_TRIGGER_DOWN x=" + x + " y=" + y + " prof=" + profId);
+                            _overlay.ShowAtCursor(x, y, profId);
+                        }));
                         return (IntPtr)1;
                     }
                 }
@@ -883,8 +970,11 @@ namespace AuraRing
                     else if (isTriggerUp)
                     {
                         _isDragging = false;
-                        LogHost("HOOK_TRIGGER_UP");
-                        _overlay.BeginInvoke((Action)(() => _overlay.SignalUp()));
+                        _overlay.BeginInvoke((Action)(() =>
+                        {
+                            LogHostAsync("HOOK_TRIGGER_UP");
+                            _overlay.SignalUp();
+                        }));
                     }
                 }
                 else if (_overlay.IsVisibleOverlay && !_isDragging)
@@ -1061,14 +1151,19 @@ namespace AuraRing
             else if (cmd == "system.lock") Native.LockWorkStation();
         }
 
+        private void LogHostAsync(string line)
+        {
+            string path = Path.Combine(_appDataDir, "auraring.log");
+            string entry = DateTime.Now.ToString("HH:mm:ss.fff") + " " + line + Environment.NewLine;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { File.AppendAllText(path, entry, Encoding.UTF8); } catch { }
+            });
+        }
+
         private void LogHost(string line)
         {
-            try
-            {
-                File.AppendAllText(Path.Combine(_appDataDir, "auraring.log"),
-                    DateTime.Now.ToString("HH:mm:ss.fff") + " " + line + Environment.NewLine, Encoding.UTF8);
-            }
-            catch { }
+            LogHostAsync(line);
         }
 
         private string GetClipboardTextSafe()
