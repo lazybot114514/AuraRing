@@ -18,6 +18,18 @@ namespace AuraRing
 {
     static class Native
     {
+        public const int WM_INPUT = 0x00FF;
+        public const uint RID_INPUT = 0x10000003;
+        public const uint RIDEV_INPUTSINK = 0x00000100;
+        public const uint RIM_TYPEMOUSE = 0;
+        public const ushort RI_MOUSE_LEFT_BUTTON_DOWN = 0x0001;
+        public const ushort RI_MOUSE_LEFT_BUTTON_UP = 0x0002;
+        public const ushort RI_MOUSE_RIGHT_BUTTON_DOWN = 0x0004;
+        public const ushort RI_MOUSE_RIGHT_BUTTON_UP = 0x0008;
+        public const ushort RI_MOUSE_MIDDLE_BUTTON_DOWN = 0x0010;
+        public const ushort RI_MOUSE_MIDDLE_BUTTON_UP = 0x0020;
+        public const ushort RI_MOUSE_WHEEL = 0x0400;
+
         public const int WH_MOUSE_LL = 14;
         public const int WM_MOUSEMOVE = 0x0200;
         public const int WM_LBUTTONDOWN = 0x0201;
@@ -124,6 +136,48 @@ namespace AuraRing
             public uint time;
             public IntPtr dwExtraInfo;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAWINPUTDEVICE
+        {
+            public ushort usUsagePage;
+            public ushort usUsage;
+            public uint dwFlags;
+            public IntPtr hwndTarget;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAWINPUTHEADER
+        {
+            public uint dwType;
+            public uint dwSize;
+            public IntPtr hDevice;
+            public IntPtr wParam;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAWMOUSE
+        {
+            public ushort usFlags;
+            public uint ulButtons; // low 16 bits = usButtonFlags, high 16 bits = usButtonData
+            public uint ulRawButtons;
+            public int lLastX;
+            public int lLastY;
+            public uint ulExtraInformation;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAWINPUT
+        {
+            public RAWINPUTHEADER header;
+            public RAWMOUSE mouse;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
@@ -586,6 +640,8 @@ namespace AuraRing
         private IntPtr _lastForegroundHwnd = IntPtr.Zero;
         private volatile bool _isDragging = false;
         private long _dragStartedTicks = 0;
+        private long _lastTriggerDownTicks = 0;
+        private long _lastTriggerUpTicks = 0;
 
         // Hook heartbeat & self-healing state (detects Windows silent WH_MOUSE_LL eviction)
         private long _lastHookTicks = 0;
@@ -598,11 +654,28 @@ namespace AuraRing
         private class MessageListenerWindow : NativeWindow
         {
             private readonly Action _onShowStudio;
-            public MessageListenerWindow(Action onShowStudio)
+            private readonly Action<ushort, short> _onRawMouse;
+
+            public MessageListenerWindow(Action onShowStudio, Action<ushort, short> onRawMouse)
             {
                 _onShowStudio = onShowStudio;
+                _onRawMouse = onRawMouse;
                 CreateHandle(new CreateParams());
+
+                // Register HID Mouse Raw Input (RIDEV_INPUTSINK) — bypasses conflicting WH_MOUSE_LL hooks (e.g. screen recorders)!
+                var rid = new Native.RAWINPUTDEVICE[]
+                {
+                    new Native.RAWINPUTDEVICE
+                    {
+                        usUsagePage = 0x01,
+                        usUsage = 0x02,
+                        dwFlags = Native.RIDEV_INPUTSINK,
+                        hwndTarget = Handle
+                    }
+                };
+                Native.RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf(typeof(Native.RAWINPUTDEVICE)));
             }
+
             protected override void WndProc(ref Message m)
             {
                 if (m.Msg == (int)Native.WM_AURARING_SHOW_STUDIO)
@@ -610,7 +683,42 @@ namespace AuraRing
                     _onShowStudio();
                     return;
                 }
+                if (m.Msg == Native.WM_INPUT)
+                {
+                    HandleRawInput(m.LParam);
+                    return;
+                }
                 base.WndProc(ref m);
+            }
+
+            private void HandleRawInput(IntPtr hRawInput)
+            {
+                uint dwSize = 0;
+                uint headerSize = (uint)Marshal.SizeOf(typeof(Native.RAWINPUTHEADER));
+                Native.GetRawInputData(hRawInput, Native.RID_INPUT, IntPtr.Zero, ref dwSize, headerSize);
+                if (dwSize == 0 || dwSize > 256) return;
+
+                IntPtr buffer = Marshal.AllocHGlobal((int)dwSize);
+                try
+                {
+                    if (Native.GetRawInputData(hRawInput, Native.RID_INPUT, buffer, ref dwSize, headerSize) == dwSize)
+                    {
+                        var raw = (Native.RAWINPUT)Marshal.PtrToStructure(buffer, typeof(Native.RAWINPUT));
+                        if (raw.header.dwType == Native.RIM_TYPEMOUSE)
+                        {
+                            ushort btnFlags = (ushort)(raw.mouse.ulButtons & 0xFFFF);
+                            short btnData = (short)((raw.mouse.ulButtons >> 16) & 0xFFFF);
+                            if (btnFlags != 0)
+                            {
+                                _onRawMouse(btnFlags, btnData);
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
             }
         }
 
@@ -625,7 +733,7 @@ namespace AuraRing
 
             LoadSavedTrigger();
 
-            _ipcWindow = new MessageListenerWindow(OpenStudio);
+            _ipcWindow = new MessageListenerWindow(OpenStudio, HandleRawMouseFallback);
 
             // 1. Pre-warm ONLY the tiny 580x580 transparent overlay off-screen (-3000,-3000).
             // IMPORTANT: Do NOT call HideOverlay() before NavigationCompleted finishes,
@@ -667,6 +775,87 @@ namespace AuraRing
             if (openSettingsOnStart)
             {
                 OpenStudio();
+            }
+        }
+
+        /// <summary>
+        /// Raw Input fallback: fires directly from HID mouse driver even when a screen recorder
+        /// or other tool swallows WH_MOUSE_LL events ahead of AuraRing in the hook chain!
+        /// Deduplicated against WH_MOUSE_LL via _lastTriggerDownTicks / _lastTriggerUpTicks.
+        /// </summary>
+        private void HandleRawMouseFallback(ushort btnFlags, short btnData)
+        {
+            long now = Stopwatch.GetTimestamp();
+
+            bool rawTriggerDown =
+                (_triggerMode == "alt-left" && (btnFlags & Native.RI_MOUSE_LEFT_BUTTON_DOWN) != 0 && Native.IsAltDown()) ||
+                (_triggerMode == "alt-right" && (btnFlags & Native.RI_MOUSE_RIGHT_BUTTON_DOWN) != 0 && Native.IsAltDown()) ||
+                (_triggerMode == "middle-click" && (btnFlags & Native.RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0);
+
+            bool rawTriggerUp =
+                (_triggerMode == "alt-left" && (btnFlags & Native.RI_MOUSE_LEFT_BUTTON_UP) != 0) ||
+                (_triggerMode == "alt-right" && (btnFlags & Native.RI_MOUSE_RIGHT_BUTTON_UP) != 0) ||
+                (_triggerMode == "middle-click" && (btnFlags & Native.RI_MOUSE_MIDDLE_BUTTON_UP) != 0);
+
+            if (rawTriggerDown && !_overlay.IsVisibleOverlay && _overlay.IsReady)
+            {
+                // If WH_MOUSE_LL already handled this press within 150ms, skip duplicate
+                double sinceHookDownMs = (now - Interlocked.Read(ref _lastTriggerDownTicks)) * 1000.0 / Stopwatch.Frequency;
+                if (sinceHookDownMs < 150) return;
+
+                IntPtr fg = Native.GetForegroundWindow();
+                bool isStudioFg = _studio != null && !_studio.IsDisposed && fg == _studio.Handle;
+                if (!isStudioFg && fg != _overlay.Handle)
+                {
+                    Native.POINT pt;
+                    if (!Native.GetCursorPos(out pt)) return;
+                    _lastForegroundHwnd = fg;
+                    _isDragging = true;
+                    _dragStartedTicks = now;
+                    Interlocked.Exchange(ref _lastTriggerDownTicks, now);
+                    string profId = DetectForegroundProfileId(fg);
+                    LogHostAsync("RAWINPUT_TRIGGER_DOWN x=" + pt.x + " y=" + pt.y + " prof=" + profId);
+                    _overlay.ShowAtCursor(pt.x, pt.y, profId);
+                    // Also climb back to the head of the WH_MOUSE_LL chain
+                    ReinstallGlobalHook("rawinput_fallback");
+                }
+            }
+            else if (_isDragging && _overlay.IsVisibleOverlay)
+            {
+                if (rawTriggerUp)
+                {
+                    double sinceHookUpMs = (now - Interlocked.Read(ref _lastTriggerUpTicks)) * 1000.0 / Stopwatch.Frequency;
+                    if (sinceHookUpMs < 120) return;
+                    _isDragging = false;
+                    Interlocked.Exchange(ref _lastTriggerUpTicks, now);
+                    LogHostAsync("RAWINPUT_TRIGGER_UP");
+                    _overlay.SignalUp();
+                }
+                else if ((btnFlags & Native.RI_MOUSE_RIGHT_BUTTON_DOWN) != 0 && _triggerMode != "alt-right")
+                {
+                    _isDragging = false;
+                    _overlay.ForceCancelAndHide();
+                }
+                else if ((btnFlags & Native.RI_MOUSE_WHEEL) != 0)
+                {
+                    int deltaY = btnData > 0 ? -120 : 120;
+                    _overlay.SignalWheel(deltaY);
+                }
+            }
+            else if (_overlay.IsVisibleOverlay && !_isDragging)
+            {
+                if ((btnFlags & Native.RI_MOUSE_RIGHT_BUTTON_DOWN) != 0)
+                {
+                    _overlay.ForceCancelAndHide();
+                }
+                else if ((btnFlags & Native.RI_MOUSE_LEFT_BUTTON_DOWN) != 0)
+                {
+                    Native.POINT pt;
+                    if (Native.GetCursorPos(out pt) && !_overlay.CurrentScreenBounds.Contains(pt.x, pt.y))
+                    {
+                        _overlay.ForceCancelAndHide();
+                    }
+                }
             }
         }
 
@@ -941,8 +1130,10 @@ namespace AuraRing
                         _lastForegroundHwnd = fg;
                         int x = info.pt.x;
                         int y = info.pt.y;
+                        long nowTicks = Stopwatch.GetTimestamp();
                         _isDragging = true;
-                        _dragStartedTicks = Stopwatch.GetTimestamp();
+                        _dragStartedTicks = nowTicks;
+                        Interlocked.Exchange(ref _lastTriggerDownTicks, nowTicks);
                         _overlay.BeginInvoke((Action)(() =>
                         {
                             string profId = DetectForegroundProfileId(fg);
@@ -970,6 +1161,7 @@ namespace AuraRing
                     else if (isTriggerUp)
                     {
                         _isDragging = false;
+                        Interlocked.Exchange(ref _lastTriggerUpTicks, Stopwatch.GetTimestamp());
                         _overlay.BeginInvoke((Action)(() =>
                         {
                             LogHostAsync("HOOK_TRIGGER_UP");
